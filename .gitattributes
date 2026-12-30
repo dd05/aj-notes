@@ -1,0 +1,2 @@
+# Signed source must retain its exact bytes even when Git is used on Windows.
+aj_notes.py -text

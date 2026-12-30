@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 from aj_notes_update import UpdateManager, UpdateError, code_version, mark_ready, read_json
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 DEFAULT_WINDOWS_ADDRESS = "10:22:33:6E:94:46"
 PRINTER_ADDRESS = None if sys.platform == "darwin" else DEFAULT_WINDOWS_ADDRESS
 PRINTER_MODEL = "P1_JPHL48D"

@@ -20,6 +20,7 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 import secrets
+import re
 import sqlite3
 import struct
 import time
@@ -27,7 +28,7 @@ import urllib.error
 import urllib.request
 from aj_notes_update import UpdateManager, UpdateError, code_version, mark_ready, read_json
 
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 DEFAULT_WINDOWS_ADDRESS = "10:22:33:6E:94:46"
 PRINTER_ADDRESS = None if sys.platform == "darwin" else DEFAULT_WINDOWS_ADDRESS
 PRINTER_MODEL = "P1_JPHL48D"
@@ -70,6 +71,47 @@ DATA_DIR = (
 )
 KEYRING_SERVICE = "AJNotes.GiftPrinter"
 KEYRING_ACCOUNT = "TelegramBotToken"
+WEB_KEYRING_ACCOUNT = "WebsiteDeviceToken"
+WEB_INTERVAL = 30
+WEB_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.I)
+WEB_URL = re.compile(r"https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev")
+WEB_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,100}")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def web_request(url, path, token=None, payload=None):
+    if not WEB_URL.fullmatch(url):
+        raise ValueError("Invalid Workers URL")
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    raw = None
+    if payload is not None:
+        raw = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url + path, data=raw, headers=headers)
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
+            return json.loads(response.read(65536))
+    except urllib.error.HTTPError as exc:
+        raise ApiError(f"Website HTTP {exc.code}") from None
+    except Exception as exc:
+        raise ApiError(f"Website connection error ({type(exc).__name__})") from None
+
+
+def device_token(create=False):
+    import keyring
+    token = keyring.get_password(KEYRING_SERVICE, WEB_KEYRING_ACCOUNT)
+    if not token and create:
+        token = secrets.token_urlsafe(32)
+        keyring.set_password(KEYRING_SERVICE, WEB_KEYRING_ACCOUNT, token)
+    if not token or not WEB_TOKEN.fullmatch(token):
+        raise ApiError("Website credential unavailable in the OS keychain")
+    return token
 
 
 class ApiError(Exception):
@@ -131,8 +173,15 @@ class Store:
                 state TEXT NOT NULL DEFAULT 'queued',
                 UNIQUE(sender_id, message_id)
             );
+            CREATE TABLE IF NOT EXISTS web_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                web_id TEXT NOT NULL UNIQUE, sender_name TEXT NOT NULL,
+                body TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued'
+            );
         """)
         with self.db:
+            self.db.execute("UPDATE web_jobs SET state='attention' WHERE state='printing'")
             columns = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
             if "accepted_at" not in columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN accepted_at INTEGER NOT NULL DEFAULT 0")
@@ -175,7 +224,7 @@ class Store:
 
     def recovery_needed(self):
         return self.get("test_needs_reset") == "1" or any(
-            row["state"] == "attention" for row in self.active_jobs()
+            row["state"] == "attention" for row in self.active_jobs() + self.web_active()
         )
 
     def sender(self, uid):
@@ -249,6 +298,54 @@ class Store:
         return self.db.execute(
             "SELECT * FROM jobs WHERE state='queued' ORDER BY id LIMIT ?", (MAX_PER_CYCLE,)
         ).fetchall()
+
+    @property
+    def web_enabled(self):
+        return self.get("web_enabled", "0") == "1"
+
+    def web_expire(self):
+        with self.db:
+            self.db.execute("UPDATE web_jobs SET state='expired',body='',sender_name='' WHERE state='queued' AND expires<=?", (int(time.time()),))
+            self.db.execute("DELETE FROM web_jobs WHERE state IN ('sent','cancelled','expired') AND created<?", (int(time.time())-7*86400,))
+
+    def web_active(self):
+        self.web_expire()
+        return self.db.execute("SELECT * FROM web_jobs WHERE state IN ('queued','printing','attention') ORDER BY id").fetchall()
+
+    def web_job(self, jid):
+        return self.db.execute("SELECT * FROM web_jobs WHERE id=?", (jid,)).fetchone()
+
+    def web_enqueue(self, row):
+        # Validate again at the local trust boundary, before touching paper.
+        if not isinstance(row, dict):
+            return False
+        wid, name, body = row.get("id"), row.get("name"), row.get("body")
+        created, expires = row.get("created"), row.get("expires")
+        if not isinstance(wid, str) or not WEB_ID.fullmatch(wid):
+            return False
+        if not isinstance(name, str) or not name.strip() or len(name)>32 or not isinstance(body, str) or not body.strip() or len(body)>MAX_MESSAGE or len(body.splitlines())>MAX_INPUT_LINES:
+            return False
+        if any(ord(c)<32 or 127<=ord(c)<=159 for c in name) or any((ord(c)<32 and c!="\n") or 127<=ord(c)<=159 for c in body):
+            return False
+        if type(created) is not int or type(expires) is not int or expires != created+172800 or created > time.time()+300:
+            return False
+        self.web_expire()
+        with self.db:
+            if self.db.execute("SELECT 1 FROM web_jobs WHERE web_id=?", (wid,)).fetchone():
+                return True
+            if expires <= time.time():
+                return True
+            if len(self.web_active()) >= 30:
+                return False
+            self.db.execute("INSERT INTO web_jobs(web_id,sender_name,body,created,expires) VALUES (?,?,?,?,?)", (wid,name,body,created,expires))
+        return True
+
+    def web_set_job(self, jid, state):
+        with self.db:
+            if state in ("sent","cancelled","expired"):
+                self.db.execute("UPDATE web_jobs SET state=?,body='',sender_name='' WHERE id=?", (state,jid))
+            else:
+                self.db.execute("UPDATE web_jobs SET state=? WHERE id=?", (state,jid))
 
     def all_senders(self):
         return self.db.execute("SELECT * FROM senders ORDER BY name").fetchall()
@@ -386,7 +483,7 @@ def render_note(sender, message, note_id=1, now=None):
 
     # Clean header with no icon. Keep the established type sizes.
     draw.text((margin, 10), "AJ NOTES", font=title, fill=1)
-    number = f"No. {note_id:03d}"
+    number = f"No. {note_id:03d}" if isinstance(note_id, int) else f"No. {note_id}"
     draw.text((right - meta.getlength(number), 10), number, font=meta, fill=1)
     top_rule = 46
     draw_divider(draw, margin, right, top_rule, DIVIDER_STYLE, DIVIDER_THICKNESS)
@@ -724,7 +821,11 @@ Plain text = queue a note.
 /allowadmin ID — approve a pending admin
 /revokeadmin — remove technical admin access
 /printerready — acknowledge power-cycle after interrupted test
-/retry ID /cancel ID — resolve uncertain or waiting notes"""
+/retry ID /cancel ID — resolve uncertain or waiting notes
+/webpair URL CODE — connect the public website (one time)
+/webon /weboff — enable or pause website notes
+/webstatus /webqueue — website status and local queue
+/webretry ID /webcancel ID — resolve website notes"""
 
 ADMIN_HELP = """AJ Notes — Technical administrator
 /status — printer and queue count
@@ -761,6 +862,9 @@ class Hub:
         self.updating = False
         self.restart_event = asyncio.Event()
         self.update_task = None
+        self.web_wake = asyncio.Event()
+        self.web_synced = None
+        self.web_error = None
 
     async def say(self, uid, text, keyboard=None):
         try:
@@ -919,6 +1023,9 @@ class Hub:
             if uid != self.store.owner and not (uid == self.store.admin and command in TECH_COMMANDS):
                 await self.say(uid, "This command is reserved for the printer owner or an authorized administrator.")
                 return
+            if command.startswith("/web"):
+                await self.web_command(uid, command, args)
+                return
             if command == "/version":
                 await self.say(uid, f"AJ Notes {VERSION} ({sys.platform})")
                 return
@@ -929,7 +1036,7 @@ class Hub:
                 await self.offer_rollback(uid)
                 return
             if command == "/status":
-                rows = self.store.active_jobs()
+                rows = self.store.active_jobs() + self.store.web_active()
                 queued = sum(r["state"] == "queued" for r in rows)
                 attention = sum(r["state"] == "attention" for r in rows)
                 state = "paused by recipient" if self.store.paused else "running"
@@ -1011,8 +1118,8 @@ class Hub:
                     await self.say(uid, "Printing is paused by the recipient. Only the recipient can resume it.")
                 elif self.store.get("test_needs_reset") == "1":
                     await self.say(uid, "Power-cycle the printer and send /printerready before resuming.")
-                elif any(r["state"] == "attention" for r in self.store.active_jobs()):
-                    await self.say(uid, "The queue is paused. Resolve uncertain notes with /retry ID or /cancel ID after checking the printer.")
+                elif self.store.recovery_needed():
+                    await self.say(uid, "The queue is paused. Resolve uncertain notes with /queue or /webqueue after checking the printer.")
                 else:
                     self.wake.set()
                     await self.say(uid, "Starting the print queue (or finishing the current batch).")
@@ -1051,6 +1158,104 @@ class Hub:
         elif result == "duplicate":
             # Already saved before a restart; do not print twice.
             return
+
+    async def web_command(self, uid, command, args):
+        if uid != self.store.owner:
+            return
+        if command == "/webpair":
+            if self.store.get("web_url"):
+                await self.say(uid, "Website already paired. Use /webstatus.")
+                return
+            if len(args)!=2 or not WEB_URL.fullmatch(args[0].rstrip("/")) or not WEB_TOKEN.fullmatch(args[1]):
+                await self.say(uid, "Use /webpair https://your-worker.your-subdomain.workers.dev ONE_TIME_CODE")
+                return
+            url, code = args[0].rstrip("/"), args[1]
+            if self.store.get("web_pair_target", url) != url:
+                await self.say(uid, "A different pairing attempt is already saved. Ask the local operator to review it.")
+                return
+            self.store.set("web_pair_target", url)
+            try:
+                token = await asyncio.to_thread(device_token, True)
+                await asyncio.to_thread(web_request,url,"/api/device/pair",None,{"code":code,"token":token})
+            except Exception as exc:
+                await self.say(uid, "Website pairing failed: " + (str(exc) if isinstance(exc, ApiError) else type(exc).__name__) + ". Check setup and retry.")
+                return
+            self.store.set("web_url", url)
+            self.store.set("web_enabled","0")
+            self.web_synced = None
+            self.web_wake.set()
+            await self.say(uid, "Website paired. Delete the pairing-code message. Send /webon to accept public notes, or /webstatus.")
+        elif command in ("/webon","/weboff"):
+            if not self.store.get("web_url"):
+                await self.say(uid, "Pair the website first.")
+                return
+            enable = command == "/webon"
+            self.store.set("web_enabled", "1" if enable else "0")
+            self.web_wake.set()
+            await self.say(uid, "Website enabled locally; cloud sync pending. Check /webstatus." if enable else "Website printing paused locally; cloud intake will stop once synced. A print already transmitting may finish. Waiting notes are retained until expiry.")
+        elif command == "/webstatus":
+            url = self.store.get("web_url")
+            rows = self.store.web_active()
+            if not url:
+                await self.say(uid, "Website not paired.")
+            else:
+                state = "on" if self.store.web_enabled else "off"
+                sync = "confirmed" if self.web_synced == self.store.web_enabled and not self.web_error else "pending / unavailable"
+                await self.say(uid, f"Website: {url}\nPublic notes: {state} (cloud sync {sync}).\nLocal waiting/attention: {len(rows)}. Global print pause: {self.store.paused}.")
+        elif command == "/webqueue":
+            rows = self.store.web_active()
+            await self.say(uid, "\n".join(f"W{r['id']} — {r['sender_name']} — {r['state']}" for r in rows) or "No local website notes waiting.")
+        elif command in ("/webcancel","/webretry") and len(args)==1 and args[0].lstrip("Ww").isdigit():
+            jid = int(args[0].lstrip("Ww"))
+            row = self.store.web_job(jid)
+            if row and command=="/webcancel" and row["state"] in ("queued","attention"):
+                self.store.web_set_job(jid,"cancelled")
+                await self.say(uid,"Website note cancelled.")
+            elif row and command=="/webretry" and row["state"]=="attention" and row["expires"]>time.time():
+                self.store.web_set_job(jid,"queued")
+                self.wake.set()
+                await self.say(uid,"Website note queued; a partial print may be duplicated.")
+            else:
+                await self.say(uid,"That action is unavailable. Expired uncertain notes can be cancelled.")
+        else:
+            await self.say(uid, "Use /webpair, /webon, /weboff, /webstatus, /webqueue, /webretry ID or /webcancel ID.")
+
+    async def web_poll(self):
+        url = self.store.get("web_url")
+        if not url or not self.store.owner or self.updating:
+            return
+        token = await asyncio.to_thread(device_token)
+        desired = self.store.web_enabled
+        if self.web_synced != desired or self.web_error:
+            await asyncio.to_thread(web_request,url,"/api/device/state",token,{"enabled":desired})
+            self.web_synced = desired
+        if not self.store.web_enabled or not desired:
+            return
+        data = await asyncio.to_thread(web_request,url,"/api/device/notes",token)
+        ids = []
+        for row in data.get("notes",[])[:10]:
+            if not self.store.web_enabled:
+                break
+            if self.store.web_enqueue(row):
+                ids.append(row["id"])
+        # Acknowledge only after the local SQLite transaction commits.
+        if ids:
+            await asyncio.to_thread(web_request,url,"/api/device/ack",token,{"ids":ids})
+            self.wake.set()
+
+    async def web_worker(self):
+        while True:
+            self.web_wake.clear()
+            try:
+                await self.web_poll()
+                self.web_error = None
+            except Exception as exc:
+                self.web_error = type(exc).__name__
+                print("Website sync:", self.web_error)
+            try:
+                await asyncio.wait_for(self.web_wake.wait(), WEB_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
 
     async def poll(self):
         delay = 3
@@ -1208,6 +1413,43 @@ class Hub:
             if self.updating or self.store.paused or self.store.recovery_needed():
                 return
             await self.print_batch()
+            if not self.offline_notified and not self.store.recovery_needed():
+                await self.print_web_batch()
+            elif not self.store.queued_jobs() and not self.store.recovery_needed():
+                await self.print_web_batch()
+
+    async def print_web_batch(self):
+        if not self.store.owner or not self.store.web_enabled:
+            return
+        for job in [r for r in self.store.web_active() if r["state"]=="queued"][:3]:
+            if self.updating or self.store.paused or not self.store.web_enabled or self.store.recovery_needed():
+                break
+            jid = job["id"]
+            current = self.store.web_job(jid)
+            if not current or current["state"] != "queued" or current["expires"] <= time.time():
+                continue
+            self.store.web_set_job(jid,"printing")
+            try:
+                image = render_note(job["sender_name"], job["body"], f"W{jid:03d}")
+                result = await print_image(image, lambda: self.store.web_enabled and not self.store.paused and not self.updating)
+            except PrinterUnavailable:
+                self.store.web_set_job(jid,"queued")
+                if not self.offline_notified:
+                    await self.owner_say("Printer unavailable. Waiting notes are saved.")
+                    self.offline_notified = True
+                break
+            except Exception as exc:
+                self.store.web_set_job(jid,"attention")
+                print("Website print needs attention:", type(exc).__name__)
+                await self.owner_say(f"Website note W{jid} may have printed partially. Check paper and power-cycle printer, then /webretry {jid} or /webcancel {jid}. Other notes paused until resolved.")
+                break
+            else:
+                self.store.web_set_job(jid,"sent" if result=="sent" else "queued")
+                if result=="sent":
+                    self.offline_notified = False
+                    print(f"Website note W{jid} sent to printer.")
+                else:
+                    break
 
     async def print_batch(self):
         if self.store.owner is None:
@@ -1426,11 +1668,13 @@ async def run(token, store, interval, setup=False, service=False):
     uncertain = [r for r in store.active_jobs() if r["state"] == "attention"]
     if uncertain:
         await hub.owner_say("Some previous prints need attention. The queue is paused. Power-cycle the printer, use /queue and /retry ID or /cancel ID.")
+    if any(r["state"]=="attention" for r in store.web_active()):
+        await hub.owner_say("A website note needs attention. Check the paper, then /webqueue and /webretry ID or /webcancel ID.")
     if store.get("test_needs_reset") == "1":
         await hub.owner_say("A previous calibration test may have been interrupted. Power-cycle the printer and send /printerready to resume.")
     mark_ready(hub.updates)
     tasks = [asyncio.create_task(coro) for coro in
-             (hub.poll(), hub.worker(), hub.battery_worker(), hub.update_worker(), hub.restart_event.wait())]
+             (hub.poll(), hub.worker(), hub.battery_worker(), hub.update_worker(), hub.web_worker(), hub.restart_event.wait())]
     try:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:

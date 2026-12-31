@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 from aj_notes_update import UpdateManager, UpdateError, code_version, mark_ready, read_json
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 DEFAULT_WINDOWS_ADDRESS = "10:22:33:6E:94:46"
 PRINTER_ADDRESS = None if sys.platform == "darwin" else DEFAULT_WINDOWS_ADDRESS
 PRINTER_MODEL = "P1_JPHL48D"
@@ -87,7 +87,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def web_request(url, path, token=None, payload=None):
     if url != WEB_BASE_URL:
         raise ValueError("Invalid Workers URL")
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": "AJNotes/2.2.2"}
     if token:
         headers["Authorization"] = "Bearer " + token
     raw = None

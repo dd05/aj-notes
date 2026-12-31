@@ -20,6 +20,8 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 import secrets
+import hashlib
+import hmac
 import re
 import sqlite3
 import struct
@@ -28,7 +30,7 @@ import urllib.error
 import urllib.request
 from aj_notes_update import UpdateManager, UpdateError, code_version, mark_ready, read_json
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 DEFAULT_WINDOWS_ADDRESS = "10:22:33:6E:94:46"
 PRINTER_ADDRESS = None if sys.platform == "darwin" else DEFAULT_WINDOWS_ADDRESS
 PRINTER_MODEL = "P1_JPHL48D"
@@ -71,11 +73,10 @@ DATA_DIR = (
 )
 KEYRING_SERVICE = "AJNotes.GiftPrinter"
 KEYRING_ACCOUNT = "TelegramBotToken"
-WEB_KEYRING_ACCOUNT = "WebsiteDeviceToken"
+WEB_BASE_URL = "https://aj-notes.ajnotes.workers.dev"
 WEB_INTERVAL = 30
 WEB_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.I)
-WEB_URL = re.compile(r"https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev")
-WEB_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,100}")
+WEB_AUTH_CONTEXT = ("AJNotes website authentication v1:" + WEB_BASE_URL).encode("utf-8")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -84,7 +85,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def web_request(url, path, token=None, payload=None):
-    if not WEB_URL.fullmatch(url):
+    if url != WEB_BASE_URL:
         raise ValueError("Invalid Workers URL")
     headers = {"Accept": "application/json"}
     if token:
@@ -103,15 +104,11 @@ def web_request(url, path, token=None, payload=None):
         raise ApiError(f"Website connection error ({type(exc).__name__})") from None
 
 
-def device_token(create=False):
-    import keyring
-    token = keyring.get_password(KEYRING_SERVICE, WEB_KEYRING_ACCOUNT)
-    if not token and create:
-        token = secrets.token_urlsafe(32)
-        keyring.set_password(KEYRING_SERVICE, WEB_KEYRING_ACCOUNT, token)
-    if not token or not WEB_TOKEN.fullmatch(token):
-        raise ApiError("Website credential unavailable in the OS keychain")
-    return token
+def device_token(bot_token):
+    # Domain-separated credential. The Telegram token itself never goes to Cloudflare.
+    if not isinstance(bot_token, str) or not bot_token:
+        raise ApiError("Telegram credential unavailable")
+    return hmac.new(bot_token.encode("utf-8"), WEB_AUTH_CONTEXT, hashlib.sha256).hexdigest()
 
 
 class ApiError(Exception):
@@ -822,7 +819,6 @@ Plain text = queue a note.
 /revokeadmin — remove technical admin access
 /printerready — acknowledge power-cycle after interrupted test
 /retry ID /cancel ID — resolve uncertain or waiting notes
-/webpair URL CODE — connect the public website (one time)
 /webon /weboff — enable or pause website notes
 /webstatus /webqueue — website status and local queue
 /webretry ID /webcancel ID — resolve website notes"""
@@ -832,14 +828,16 @@ ADMIN_HELP = """AJ Notes — Technical administrator
 /battery — get printer battery
 /version — software version
 /checkupdate — ask the recipient to review an available update
+/webon /weboff — enable or pause public website notes
+/webstatus — website connection and queue count
 /printnow — process approved waiting notes
 /testprint — calibration strip
 /testlong — 200-character sample
 /request — ask the recipient for permission to send your own notes
-Only the recipient can approve senders, change access, pause/resume or inspect the queue."""
+Only the recipient can approve senders, change roles, pause/resume all printing, inspect the queue, or approve software installation."""
 
 SENDER_HELP = "AJ Notes — Sender. Send /request to request access. Approved senders can send text notes (up to 200 characters)."
-TECH_COMMANDS = {"/status", "/battery", "/version", "/printnow", "/testprint", "/testlong", "/checkupdate"}
+TECH_COMMANDS = {"/status", "/battery", "/version", "/printnow", "/testprint", "/testlong", "/checkupdate", "/webon", "/weboff", "/webstatus"}
 
 
 class Hub:
@@ -1160,48 +1158,26 @@ class Hub:
             return
 
     async def web_command(self, uid, command, args):
-        if uid != self.store.owner:
+        if not self.store.staff(uid):
             return
-        if command == "/webpair":
-            if self.store.get("web_url"):
-                await self.say(uid, "Website already paired. Use /webstatus.")
-                return
-            if len(args)!=2 or not WEB_URL.fullmatch(args[0].rstrip("/")) or not WEB_TOKEN.fullmatch(args[1]):
-                await self.say(uid, "Use /webpair https://your-worker.your-subdomain.workers.dev ONE_TIME_CODE")
-                return
-            url, code = args[0].rstrip("/"), args[1]
-            if self.store.get("web_pair_target", url) != url:
-                await self.say(uid, "A different pairing attempt is already saved. Ask the local operator to review it.")
-                return
-            self.store.set("web_pair_target", url)
-            try:
-                token = await asyncio.to_thread(device_token, True)
-                await asyncio.to_thread(web_request,url,"/api/device/pair",None,{"code":code,"token":token})
-            except Exception as exc:
-                await self.say(uid, "Website pairing failed: " + (str(exc) if isinstance(exc, ApiError) else type(exc).__name__) + ". Check setup and retry.")
-                return
-            self.store.set("web_url", url)
-            self.store.set("web_enabled","0")
+        if uid != self.store.owner and command not in ("/webon", "/weboff", "/webstatus"):
+            await self.say(uid, "Recipient only.")
+            return
+        if command in ("/webon","/weboff"):
+            enable = command == "/webon"
+            changed = self.store.web_enabled != enable
+            self.store.set("web_enabled", "1" if enable else "0")
             self.web_synced = None
             self.web_wake.set()
-            await self.say(uid, "Website paired. Delete the pairing-code message. Send /webon to accept public notes, or /webstatus.")
-        elif command in ("/webon","/weboff"):
-            if not self.store.get("web_url"):
-                await self.say(uid, "Pair the website first.")
-                return
-            enable = command == "/webon"
-            self.store.set("web_enabled", "1" if enable else "0")
-            self.web_wake.set()
             await self.say(uid, "Website enabled locally; cloud sync pending. Check /webstatus." if enable else "Website printing paused locally; cloud intake will stop once synced. A print already transmitting may finish. Waiting notes are retained until expiry.")
+            if changed and uid == self.store.admin:
+                await self.owner_say("Your technical administrator " + ("enabled" if enable else "paused") + " public website notes. You can use /weboff or /revokeadmin at any time. Global /pause still takes priority.")
         elif command == "/webstatus":
-            url = self.store.get("web_url")
             rows = self.store.web_active()
-            if not url:
-                await self.say(uid, "Website not paired.")
-            else:
-                state = "on" if self.store.web_enabled else "off"
-                sync = "confirmed" if self.web_synced == self.store.web_enabled and not self.web_error else "pending / unavailable"
-                await self.say(uid, f"Website: {url}\nPublic notes: {state} (cloud sync {sync}).\nLocal waiting/attention: {len(rows)}. Global print pause: {self.store.paused}.")
+            state = "on" if self.store.web_enabled else "off"
+            sync = "confirmed" if self.web_synced == self.store.web_enabled and not self.web_error else "pending / unavailable"
+            error = f"\nLast sync error: {self.web_error}" if self.web_error else ""
+            await self.say(uid, f"Website: {WEB_BASE_URL}\nPublic notes: {state} (cloud sync {sync}).\nLocal waiting/attention: {len(rows)}. Global print pause: {self.store.paused}.{error}")
         elif command == "/webqueue":
             rows = self.store.web_active()
             await self.say(uid, "\n".join(f"W{r['id']} — {r['sender_name']} — {r['state']}" for r in rows) or "No local website notes waiting.")
@@ -1218,13 +1194,13 @@ class Hub:
             else:
                 await self.say(uid,"That action is unavailable. Expired uncertain notes can be cancelled.")
         else:
-            await self.say(uid, "Use /webpair, /webon, /weboff, /webstatus, /webqueue, /webretry ID or /webcancel ID.")
+            await self.say(uid, "Use /webon, /weboff, /webstatus, /webqueue, /webretry ID or /webcancel ID. No pairing code is needed.")
 
     async def web_poll(self):
-        url = self.store.get("web_url")
-        if not url or not self.store.owner or self.updating:
+        url = WEB_BASE_URL
+        if not self.store.owner or self.updating:
             return
-        token = await asyncio.to_thread(device_token)
+        token = device_token(self.api.token)
         desired = self.store.web_enabled
         if self.web_synced != desired or self.web_error:
             await asyncio.to_thread(web_request,url,"/api/device/state",token,{"enabled":desired})
@@ -1250,7 +1226,7 @@ class Hub:
                 await self.web_poll()
                 self.web_error = None
             except Exception as exc:
-                self.web_error = type(exc).__name__
+                self.web_error = str(exc) if isinstance(exc, ApiError) else type(exc).__name__
                 print("Website sync:", self.web_error)
             try:
                 await asyncio.wait_for(self.web_wake.wait(), WEB_INTERVAL)
